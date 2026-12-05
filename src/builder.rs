@@ -954,6 +954,11 @@ impl<'a, 'gcc, 'tcx> BuilderMethods<'a, 'tcx> for Builder<'a, 'gcc, 'tcx> {
     }
 
     fn fneg(&mut self, a: RValue<'gcc>) -> RValue<'gcc> {
+        // A scalar f16 is stored as u16 when the target lacks native half precision.
+        if a.get_type().is_compatible_with(self.cx.u16_type) {
+            let sign_bit = self.context.new_rvalue_from_int(self.cx.u16_type, 0x8000);
+            return self.xor(a, sign_bit);
+        }
         set_rvalue_location(
             self,
             self.cx.context.new_unary_op(self.location, UnaryOp::Minus, a.get_type(), a),
