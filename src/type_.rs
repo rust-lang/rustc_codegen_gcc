@@ -83,7 +83,8 @@ impl<'gcc, 'tcx> CodegenCx<'gcc, 'tcx> {
     /// Call only for a floating-point operand or SIMD lane. Without native f16,
     /// `type_f16` stores its bits in a u16, which also represents Rust integers.
     pub(crate) fn is_emulated_f16(&self, ty: Type<'gcc>) -> bool {
-        self.type_f16().is_compatible_with(self.u16_type) && ty.is_compatible_with(self.u16_type)
+        self.type_f16().is_compatible_with(self.u16_type)
+            && ty.unqualified().is_compatible_with(self.u16_type)
     }
 
     pub fn type_float_from_ty(&self, t: ty::FloatTy) -> Type<'gcc> {
@@ -337,6 +338,8 @@ impl<'gcc, 'tcx> BaseTypeCodegenMethods for CodegenCx<'gcc, 'tcx> {
                 16 => Some(Float::F128),
                 _ => panic!("Cannot get width of float type {typ:?}"),
             }
+        } else if self.is_emulated_f16(typ) {
+            Some(Float::F16)
         } else {
             None
         }
@@ -350,6 +353,8 @@ impl<'gcc, 'tcx> BaseTypeCodegenMethods for CodegenCx<'gcc, 'tcx> {
             Some(Float::F32)
         } else if typ.is_compatible_with(f64) {
             Some(Float::F64)
+        } else if self.is_emulated_f16(typ) {
+            Some(Float::F16)
         } else {
             None
         }

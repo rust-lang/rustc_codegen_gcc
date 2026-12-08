@@ -281,6 +281,13 @@ impl<'a, 'gcc, 'tcx> IntrinsicCallBuilderMethods<'tcx> for Builder<'a, 'gcc, 'tc
                 };
                 use ty::FloatTy::*;
                 let func = match (name, float_ty) {
+                    (_, F16) if !self.cx.supports_f16_type => {
+                        return IntrinsicResult::Fallback(Instance::new_raw(
+                            instance.def_id(),
+                            instance.args,
+                        ));
+                    }
+
                     (sym::copysign, F32) => self.context.get_builtin_function("copysignf"),
                     (sym::copysign, F64) => self.context.get_builtin_function("copysign"),
 
