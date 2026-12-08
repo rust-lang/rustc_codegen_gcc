@@ -540,6 +540,26 @@ impl<'a, 'gcc, 'tcx> IntrinsicCallBuilderMethods<'tcx> for Builder<'a, 'gcc, 'tc
             if let Some(result) = amx::codegen_tile_intrinsic(self, sym, args, ret_layout) {
                 return result;
             }
+            // Not a function either: the builtin of x86 for it, `__builtin_ia32_pmaxsd128`,
+            // needs SSE4.1.
+            if sym == "llvm.smax.v4i32" {
+                let (a, b) = (args[0].immediate(), args[1].immediate());
+                let vector_type = a.get_type();
+                // The operands are compared as signed integers whatever their type is.
+                let signed_type = self.type_vector(self.i32_type, 4);
+                let (a, b) = (
+                    self.bitcast_if_needed(a, signed_type),
+                    self.bitcast_if_needed(b, signed_type),
+                );
+                let greater =
+                    self.context.new_comparison(self.location, ComparisonOp::GreaterThan, a, b);
+                let maximum = self.vector_select(greater, a, b);
+                return self.bitcast_if_needed(maximum, vector_type);
+            }
+            #[cfg(feature = "master")]
+            if let Some(result) = llvm::codegen_sse_comparison(self, sym, args) {
+                return result;
+            }
 
             let func = if let Some(func) = self.intrinsics.borrow().get(sym) {
                 *func

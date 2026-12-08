@@ -1,5 +1,4 @@
 use std::borrow::Cow;
-use std::collections::HashSet;
 use std::env;
 
 use gccjit::Context;
@@ -259,22 +258,6 @@ pub fn new_context<'gcc>(sess: &Session) -> Context<'gcc> {
     if sess.panic_strategy().unwinds() {
         context.add_command_line_option("-fexceptions");
         context.add_driver_option("-fexceptions");
-    }
-
-    let disabled_features: HashSet<_> = sess
-        .opts
-        .cg
-        .target_feature
-        .split(',')
-        .filter(|feature| feature.starts_with('-'))
-        .map(|string| &string[1..])
-        .collect();
-
-    if !disabled_features.contains("avx") && sess.target.arch == Arch::X86_64 {
-        // NOTE: we always enable AVX because the equivalent of llvm.x86.sse2.cmp.pd in GCC for
-        // SSE2 is multiple builtins, so we use the AVX __builtin_ia32_cmppd instead.
-        // FIXME(antoyo): use the proper builtins for llvm.x86.sse2.cmp.pd and similar.
-        context.add_command_line_option("-mavx");
     }
 
     add_feature_options(&context, &sess.target.arch, &sess.backend_target_features);
