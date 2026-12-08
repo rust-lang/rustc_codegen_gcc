@@ -248,6 +248,13 @@ impl<'gcc, 'tcx> ConstCodegenMethods for CodegenCx<'gcc, 'tcx> {
     }
 
     fn const_real(&self, typ: Type<'gcc>, val: f64) -> RValue<'gcc> {
+        if self.is_emulated_f16_scalar_type(typ) {
+            use rustc_apfloat::ieee::{Double, Half};
+            use rustc_apfloat::{Float as _, FloatConvert as _};
+
+            let half: Half = Double::from_bits(val.to_bits().into()).convert(&mut false).value;
+            return self.const_uint(typ, half.to_bits() as u64);
+        }
         self.context.new_rvalue_from_double(typ, val)
     }
 

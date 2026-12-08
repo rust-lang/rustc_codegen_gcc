@@ -533,15 +533,15 @@ fn target_config(sess: &EarlySession, target_info: &SharedTargetInfo) -> TargetC
         },
     );
 
-    let has_reliable_f16 = target_info.supports_target_dependent_type(CType::Float16);
     let has_reliable_f16b = target_info.supports_target_dependent_type(CType::BFloat16);
     let has_reliable_f128 = target_info.supports_target_dependent_type(CType::Float128);
 
     TargetConfig {
         rust_target_features,
-        // There are no known bugs with GCC support for f16 or f128
-        has_reliable_f16,
-        has_reliable_f16_math: has_reliable_f16,
+        // `f16` is emulated via `u16` + `compiler-builtins` (and `core` math fallbacks) when GCC
+        // lacks native `Float16`. `has_reliable_f16` enables `f16` helpers in `compiler-builtins`.
+        has_reliable_f16: true,
+        has_reliable_f16_math: true,
         has_reliable_f16b,
         has_reliable_f128,
         has_reliable_f128_math: has_reliable_f128,

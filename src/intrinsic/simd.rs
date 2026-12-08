@@ -731,6 +731,10 @@ pub fn generic_simd_intrinsic<'a, 'gcc, 'tcx>(
             _ => Style::Unsupported,
         };
 
+        let vector = args[0].immediate();
+        let in_is_f16 = matches!(in_elem.kind(), ty::Float(f) if f.bit_width() == 16);
+        let out_is_f16 = matches!(out_elem.kind(), ty::Float(f) if f.bit_width() == 16);
+
         match (in_style, out_style) {
             (Style::Unsupported, Style::Unsupported) => {
                 require!(
@@ -746,19 +750,36 @@ pub fn generic_simd_intrinsic<'a, 'gcc, 'tcx>(
                 );
             }
             (Style::Float, Style::Int(sign)) if name == sym::simd_as => {
-                let vector = args[0].immediate();
-                let elem_type =
-                    llret_ty.dyncast_vector().expect("vector return type").get_element_type();
-                let values: Vec<_> = (0..in_len)
-                    .map(|i| {
-                        let index = bx.context.new_rvalue_from_long(bx.usize_type, i as _);
-                        let value = bx.extract_element(vector, index);
-                        bx.cast_float_to_int(matches!(sign, Sign::Signed), value, elem_type)
-                    })
-                    .collect();
-                return Ok(bx.context.new_rvalue_from_vector(bx.location, llret_ty, &values));
+                return Ok(bx.map_vector_elements(vector, llret_ty, |bx, value, elem_ty| {
+                    bx.cast_float_to_int(matches!(sign, Sign::Signed), value, elem_ty)
+                }));
             }
-            _ => return Ok(bx.context.convert_vector(None, args[0].immediate(), llret_ty)),
+            (Style::Float, Style::Float)
+                if !bx.cx.supports_f16_type && (in_is_f16 || out_is_f16) =>
+            {
+                return Ok(bx.map_vector_elements(vector, llret_ty, |bx, value, elem_ty| {
+                    if in_is_f16 { bx.fpext(value, elem_ty) } else { bx.fptrunc(value, elem_ty) }
+                }));
+            }
+            (Style::Int(sign), Style::Float) if !bx.cx.supports_f16_type && out_is_f16 => {
+                return Ok(bx.map_vector_elements(vector, llret_ty, |bx, value, elem_ty| {
+                    if matches!(sign, Sign::Signed) {
+                        bx.sitofp(value, elem_ty)
+                    } else {
+                        bx.uitofp(value, elem_ty)
+                    }
+                }));
+            }
+            (Style::Float, Style::Int(sign)) if !bx.cx.supports_f16_type && in_is_f16 => {
+                return Ok(bx.map_vector_elements(vector, llret_ty, |bx, value, elem_ty| {
+                    if matches!(sign, Sign::Signed) {
+                        bx.fptosi(value, elem_ty)
+                    } else {
+                        bx.fptoui(value, elem_ty)
+                    }
+                }));
+            }
+            _ => return Ok(bx.context.convert_vector(None, vector, llret_ty)),
         }
     }
 
@@ -869,6 +890,28 @@ pub fn generic_simd_intrinsic<'a, 'gcc, 'tcx>(
             });
         };
         let elem_ty = bx.cx.type_float_from_ty(*f);
+        if name == sym::simd_fabs && f.bit_width() == 16 {
+            // Clear the sign bit directly so f16 sNaN payloads are not quieted by widening to f64.
+            let val = args[0].immediate();
+            let val_ty = val.get_type();
+            let (bits, bits_ty, mask_elem_ty) = if let Some((elem_ty, _)) =
+                bx.cx.emulated_f16_vector_info(val_ty)
+            {
+                (val, val_ty, elem_ty)
+            } else {
+                let u16_vec_ty = bx.cx.type_vector(bx.cx.u16_type, in_len);
+                (bx.context.new_bitcast(bx.location, val, u16_vec_ty), u16_vec_ty, bx.cx.u16_type)
+            };
+            let mask_elem = bx.cx.gcc_uint(mask_elem_ty, 0x7fff);
+            let mask = bx.context.new_rvalue_from_vector(
+                bx.location,
+                bits_ty,
+                &vec![mask_elem; in_len as usize],
+            );
+            let cleared =
+                bx.context.new_binary_op(bx.location, BinaryOp::BitwiseAnd, bits_ty, bits, mask);
+            return Ok(bx.cx.bitcast_if_needed(cleared, val_ty));
+        }
         let (elem_ty_str, elem_ty, cast_type) = match f.bit_width() {
             16 => ("", elem_ty, Some(bx.cx.double_type)),
             32 => ("f", elem_ty, None),
@@ -918,13 +961,13 @@ pub fn generic_simd_intrinsic<'a, 'gcc, 'tcx>(
                 // FIXME: it would probably be better to not have casts here and use the proper
                 // instructions.
                 if let Some(typ) = cast_type {
-                    element = bx.context.new_cast(None, element, typ);
+                    element = bx.fpext(element, typ);
                 }
                 arguments.push(element);
             }
             let mut result = bx.context.new_call(None, function, &arguments);
             if cast_type.is_some() {
-                result = bx.context.new_cast(None, result, elem_ty);
+                result = bx.fptrunc(result, elem_ty);
             }
             vector_elements.push(result);
         }
@@ -1380,7 +1423,7 @@ pub fn generic_simd_intrinsic<'a, 'gcc, 'tcx>(
     }
 
     macro_rules! arith_red {
-        ($name:ident : $vec_op:expr, $float_reduce:ident, $ordered:expr, $op:ident,
+        ($name:ident : $vec_op:expr, $float_reduce:ident, $ordered:expr, $op:ident, $float_op:ident,
          $identity:expr) => {
             if name == sym::$name {
                 require!(
@@ -1403,6 +1446,16 @@ pub fn generic_simd_intrinsic<'a, 'gcc, 'tcx>(
                             // ordered arithmetic reductions take an accumulator
                             let acc = args[1].immediate();
                             Ok(bx.$float_reduce(acc, args[0].immediate()))
+                        } else if bx
+                            .cx
+                            .emulated_f16_vector_info(args[0].immediate().get_type())
+                            .is_some()
+                        {
+                            Ok(bx.vector_fold_elements(
+                                args[0].immediate(),
+                                None,
+                                Builder::$float_op,
+                            ))
                         } else {
                             Ok(bx.vector_reduce_op(args[0].immediate(), $vec_op))
                         }
@@ -1425,6 +1478,7 @@ pub fn generic_simd_intrinsic<'a, 'gcc, 'tcx>(
         vector_reduce_fadd_reassoc,
         false,
         add,
+        fadd,
         0.0 // FIXME: Use this argument.
     );
     arith_red!(
@@ -1432,6 +1486,7 @@ pub fn generic_simd_intrinsic<'a, 'gcc, 'tcx>(
         vector_reduce_fmul_reassoc,
         false,
         mul,
+        fmul,
         1.0
     );
     arith_red!(
@@ -1439,6 +1494,7 @@ pub fn generic_simd_intrinsic<'a, 'gcc, 'tcx>(
         vector_reduce_fadd,
         true,
         add,
+        fadd,
         0.0
     );
     arith_red!(
@@ -1446,6 +1502,7 @@ pub fn generic_simd_intrinsic<'a, 'gcc, 'tcx>(
         vector_reduce_fmul,
         true,
         mul,
+        fmul,
         1.0
     );
 

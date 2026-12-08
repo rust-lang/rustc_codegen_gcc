@@ -337,6 +337,8 @@ impl<'gcc, 'tcx> BaseTypeCodegenMethods for CodegenCx<'gcc, 'tcx> {
                 16 => Some(Float::F128),
                 _ => panic!("Cannot get width of float type {typ:?}"),
             }
+        } else if self.is_emulated_f16_scalar_type(typ) {
+            Some(Float::F16)
         } else {
             None
         }
@@ -350,6 +352,8 @@ impl<'gcc, 'tcx> BaseTypeCodegenMethods for CodegenCx<'gcc, 'tcx> {
             Some(Float::F32)
         } else if typ.is_compatible_with(f64) {
             Some(Float::F64)
+        } else if self.is_emulated_f16_scalar_type(typ) {
+            Some(Float::F16)
         } else {
             None
         }
