@@ -109,7 +109,7 @@ jobs:
       run: |
         # The LTO frontend must get the user's GCC arguments too: with -fcf-protection=full, the
         # indirectly called function starts with endbr64.
-        CHANNEL="release" ./y.sh rustc -Copt-level=3 -Clto=fat -Cllvm-args=-fcf-protection=full tests/fat_lto_gcc_args.rs -o fat_lto_gcc_args
+        CHANNEL="release" ./y.sh rustc -Copt-level=3 -Clto=fat -Cllvm-args=-fcf-protection=full tests/run/fat_lto_gcc_args.rs -o fat_lto_gcc_args
         output=$(./fat_lto_gcc_args)
         if [ "$output" != "42" ]; then
           echo "ERROR: unexpected output: $output"

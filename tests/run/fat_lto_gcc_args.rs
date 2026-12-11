@@ -1,3 +1,9 @@
+// Compiler:
+//
+// Run-time:
+//   status: 0
+//   stdout: 42
+
 // With fat LTO, the LTO frontend compiles the final object file: it must get the GCC arguments
 // passed with `-Cllvm-args` too (https://github.com/rust-lang/rustc_codegen_gcc/issues/1020).
 // The CI compiles this file with `-Cllvm-args=-fcf-protection=full` and checks that

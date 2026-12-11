@@ -157,7 +157,7 @@ pub(crate) fn codegen(
                         }
                         // NOTE: the LTO frontend only sees the options given here, so pass the
                         // user's GCC arguments again (e.g. -mno-gpopt on MIPS or
-                        // -fsanitize=address would otherwise be lost).
+                        // -fcf-protection would otherwise be lost).
                         for arg in &module.module_llvm.lto_llvm_args {
                             context.add_driver_option(arg);
                         }
