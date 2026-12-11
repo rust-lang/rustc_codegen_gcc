@@ -105,6 +105,22 @@ jobs:
           exit 1
         fi
 
+    - name: LTO GCC arguments test
+      run: |
+        # The LTO frontend must get the user's GCC arguments too: with -fcf-protection=full, the
+        # indirectly called function starts with endbr64.
+        CHANNEL="release" ./y.sh rustc -Copt-level=3 -Clto=fat -Cllvm-args=-fcf-protection=full tests/fat_lto_gcc_args.rs -o fat_lto_gcc_args
+        output=$(./fat_lto_gcc_args)
+        if [ "$output" != "42" ]; then
+          echo "ERROR: unexpected output: $output"
+          exit 1
+        fi
+        if ! objdump -d fat_lto_gcc_args | grep -A1 "<cg_gcc_bump>:" | grep -q endbr64; then
+          echo "ERROR: cg_gcc_bump does not start with endbr64"
+          echo "The GCC arguments from -Cllvm-args were not passed to the LTO frontend"
+          exit 1
+        fi
+
     - name: LTO test
       run: |
         CHANNEL="release" ./y.sh cargo build --release --manifest-path tests/hello-world/Cargo.toml

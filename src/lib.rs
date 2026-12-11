@@ -357,6 +357,7 @@ impl ExtraBackendMethods for GccCodegenBackend {
         let mut mods = GccContext {
             context: Arc::new(SyncContext::new(gcc_util::new_context(tcx.sess))),
             relocation_model: tcx.sess.relocation_model(),
+            lto_llvm_args: vec![],
             lto_mode: LtoMode::None,
             lto_supported: self.config().lto_supported,
             temp_dir: None,
@@ -391,6 +392,9 @@ pub struct GccContext {
     /// This field is needed in order to be able to set the flag -fPIC when necessary when doing
     /// LTO.
     relocation_model: RelocModel,
+    /// The user's GCC arguments (`-Cllvm-args`), set when doing fat LTO: the LTO frontend
+    /// compiles the object file in a new context, which needs them again.
+    lto_llvm_args: Vec<String>,
     lto_mode: LtoMode,
     lto_supported: bool,
     // Temporary directory used by LTO. We keep it here so that it's not removed before linking.

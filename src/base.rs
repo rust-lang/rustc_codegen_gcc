@@ -203,6 +203,7 @@ pub fn compile_codegen_unit(
             GccContext {
                 context: Arc::new(SyncContext::new(context)),
                 relocation_model: tcx.sess.relocation_model(),
+                lto_llvm_args: vec![],
                 lto_supported,
                 lto_mode: LtoMode::None,
                 temp_dir: None,
