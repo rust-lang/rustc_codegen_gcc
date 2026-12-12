@@ -202,7 +202,7 @@ impl<'gcc, 'tcx> StaticCodegenMethods for CodegenCx<'gcc, 'tcx> {
 impl<'gcc, 'tcx> CodegenCx<'gcc, 'tcx> {
     /// Need to have the `SHF_GNU_RETAIN` flag, so needs to use the `retain` attribute instead of
     /// `used`. This is used by `#[used(linker)]`.
-    pub fn add_retained_global(&mut self, global: LValue<'gcc>) {
+    pub fn add_retained_global(&self, global: LValue<'gcc>) {
         // We need to add the `used` C attribute in any case.
         self.add_used_global(global);
         #[cfg(feature = "master")]
@@ -210,7 +210,7 @@ impl<'gcc, 'tcx> CodegenCx<'gcc, 'tcx> {
     }
 
     /// This is used by `#[used(compiler)]` and `#[used]`.
-    pub fn add_used_global(&mut self, _global: LValue<'gcc>) {
+    pub fn add_used_global(&self, _global: LValue<'gcc>) {
         #[cfg(feature = "master")]
         _global.add_attribute(VarAttribute::Used);
     }
