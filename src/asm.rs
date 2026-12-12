@@ -12,8 +12,8 @@ use rustc_codegen_ssa::traits::{
 };
 use rustc_data_structures::fx::FxHashMap;
 use rustc_middle::mir::interpret::{GlobalAlloc, PointerArithmetic, Scalar};
-use rustc_middle::ty::Instance;
 use rustc_middle::ty::layout::LayoutOf;
+use rustc_middle::ty::{Instance, SymbolName};
 use rustc_span::{DUMMY_SP, Span, bug};
 use rustc_target::asm::*;
 
@@ -420,8 +420,8 @@ impl<'a, 'gcc, 'tcx> AsmBuilderMethods<'tcx> for Builder<'a, 'gcc, 'tcx> {
                     Scalar::Ptr(ptr, _) => {
                         let (prov, _) = ptr.prov_and_relative_offset();
                         let global_alloc = self.tcx.global_alloc(prov.alloc_id());
-                        let (val, sym) = self.cx.alloc_to_backend(global_alloc, true).unwrap();
-                        const_syms.insert(rust_idx, sym.unwrap());
+                        let (val, sym) = self.cx.asm_global_alloc(global_alloc);
+                        const_syms.insert(rust_idx, sym);
                         inputs.push(AsmInOperand { constraint: "X".into(), rust_idx, val });
                     }
                 },
@@ -1022,11 +1022,7 @@ impl<'gcc, 'tcx> AsmCodegenMethods<'tcx> for CodegenCx<'gcc, 'tcx> {
                                             self.add_used_static(def_id);
                                             self.symbol_name(Instance::mono(self.tcx, def_id))
                                         }
-                                        _ => {
-                                            let (_, syms) =
-                                                self.alloc_to_backend(global_alloc, true).unwrap();
-                                            syms.unwrap()
-                                        }
+                                        _ => self.asm_global_alloc(global_alloc).1,
                                     };
                                     template_str.push_str(symbol_name);
 
@@ -1071,6 +1067,43 @@ impl<'gcc, 'tcx> AsmCodegenMethods<'tcx> for CodegenCx<'gcc, 'tcx> {
         // some targets to add a leading underscore (Mach-O)
         // or byte count suffixes (x86 Windows).
         self.symbol_name(instance).to_string()
+    }
+}
+
+impl<'gcc, 'tcx> CodegenCx<'gcc, 'tcx> {
+    /// The address and symbol name of an allocation referenced from an asm block.
+    fn asm_global_alloc(&self, global_alloc: GlobalAlloc<'tcx>) -> (RValue<'gcc>, &'tcx str) {
+        // FIXME(@Amanieu): Additional mangling is needed on some targets to add a leading
+        // underscore (Mach-O) or byte count suffixes (x86 Windows).
+        let symbol_name = match global_alloc {
+            GlobalAlloc::Function { instance } => Some(self.symbol_name(instance)),
+            GlobalAlloc::Static(def_id) => Some(self.symbol_name(Instance::mono(self.tcx, def_id))),
+            GlobalAlloc::Memory(_) | GlobalAlloc::VTable(..) => None,
+            GlobalAlloc::TypeId { .. } => bug!("can't pass a type id to assembly"),
+        };
+
+        let value = self.alloc_to_backend(global_alloc).unwrap();
+
+        // These allocations would normally be anonymous, with a name that is unique to the
+        // module, but not globally unique. LTO can rename these symbols if there are conflicts.
+        //
+        // But the name is baked into the assembly string and cannot be changed there. So, we
+        // must guarantee a globally unique name.
+        let symbol_name = symbol_name.unwrap_or_else(|| {
+            // Make sure we don't rename the same value twice.
+            let mut cache = self.global_asm_symbols.borrow_mut();
+            let name = cache.entry(value).or_insert_with(|| {
+                let name = self.generate_global_symbol_name();
+                let global = *self.global_lvalues.borrow().get(&value).unwrap();
+                #[cfg(feature = "master")]
+                global.set_name(&name);
+                self.add_used_global(global);
+                name
+            });
+            SymbolName::new(self.tcx, name).name
+        });
+
+        (value, symbol_name)
     }
 }
 

@@ -130,6 +130,9 @@ pub struct CodegenCx<'gcc, 'tcx> {
     /// FIXME(antoyo): remove when the rustc API is fixed.
     pub global_lvalues: RefCell<FxHashMap<RValue<'gcc>, LValue<'gcc>>>,
 
+    /// Cache of globally unique names for const operands to global assembly (value -> name)
+    pub global_asm_symbols: RefCell<FxHashMap<RValue<'gcc>, String>>,
+
     /// Cache of constant strings,
     pub const_str_cache: RefCell<FxHashMap<String, LValue<'gcc>>>,
 
@@ -326,6 +329,7 @@ impl<'gcc, 'tcx> CodegenCx<'gcc, 'tcx> {
             vtables: Default::default(),
             const_globals: Default::default(),
             global_lvalues: Default::default(),
+            global_asm_symbols: Default::default(),
             const_str_cache: Default::default(),
             globals: Default::default(),
             scalar_types: Default::default(),
