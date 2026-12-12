@@ -1,7 +1,7 @@
 use std::borrow::Cow;
 
-use gccjit::{CType, Context, Field, Function, FunctionPtrType, RValue, ToRValue, Type};
-use rustc_codegen_ssa::traits::BuilderMethods;
+use gccjit::{Context, Field, Function, FunctionPtrType, RValue, ToRValue, Type};
+use rustc_codegen_ssa::traits::{BaseTypeCodegenMethods, BuilderMethods};
 #[cfg(feature = "master")]
 use rustc_target::spec::Arch;
 
@@ -788,9 +788,13 @@ pub fn adjust_intrinsic_arguments<'a, 'b, 'gcc, 'tcx>(
             }
             "fma" => {
                 let mut new_args = args.to_vec();
-                new_args[0] = builder.context.new_cast(None, new_args[0], builder.double_type);
-                new_args[1] = builder.context.new_cast(None, new_args[1], builder.double_type);
-                new_args[2] = builder.context.new_cast(None, new_args[2], builder.double_type);
+                for arg in &mut new_args {
+                    *arg = if builder.cx.is_emulated_f16_scalar_type(arg.get_type()) {
+                        builder.cx.emulated_f16_to_float(*arg, builder.double_type, None)
+                    } else {
+                        builder.context.new_cast(None, *arg, builder.double_type)
+                    };
+                }
                 args = new_args.into();
             }
             "__builtin_ia32_sqrtsh_mask_round"
@@ -910,8 +914,12 @@ pub fn adjust_intrinsic_return_value<'a, 'gcc, 'tcx>(
             );
         }
         "fma" => {
-            let f16_type = builder.context.new_c_type(CType::Float16);
-            return_value = builder.context.new_cast(None, return_value, f16_type);
+            let f16_type = builder.cx.type_f16();
+            return_value = if builder.cx.is_emulated_f16_scalar_type(f16_type) {
+                builder.cx.float_to_emulated_f16(return_value, f16_type, None)
+            } else {
+                builder.context.new_cast(None, return_value, f16_type)
+            };
         }
         "__builtin_ia32_encodekey128_u32" => {
             // The builtin __builtin_ia32_encodekey128_u32 writes the result in its pointer argument while

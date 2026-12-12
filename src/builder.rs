@@ -42,6 +42,7 @@ use crate::type_of::LayoutGccExt;
 // FIXME(antoyo)
 type Funclet = ();
 
+#[derive(Copy, Clone)]
 enum ExtremumOperation {
     Max,
     Min,
@@ -475,6 +476,85 @@ impl<'a, 'gcc, 'tcx> Builder<'a, 'gcc, 'tcx> {
         );
         result.to_rvalue()
     }
+
+    pub(crate) fn map_vector_elements(
+        &mut self,
+        vector: RValue<'gcc>,
+        dest_vec_ty: Type<'gcc>,
+        mut f: impl FnMut(&mut Self, RValue<'gcc>, Type<'gcc>) -> RValue<'gcc>,
+    ) -> RValue<'gcc> {
+        let dest_vec = dest_vec_ty.unqualified().dyncast_vector().expect("vector return type");
+        let dest_elem_ty = dest_vec.get_element_type();
+        let num_units = dest_vec.get_num_units();
+        let elements: Vec<_> = (0..num_units)
+            .map(|i| {
+                let index = self.context.new_rvalue_from_long(self.cx.ulong_type, i as i64);
+                let lane = self.extract_element(vector, index);
+                f(self, lane, dest_elem_ty)
+            })
+            .collect();
+        self.context.new_rvalue_from_vector(self.location, dest_vec_ty, &elements)
+    }
+
+    fn emulated_f16_to_f32(&mut self, value: RValue<'gcc>) -> Option<RValue<'gcc>> {
+        self.emulated_f16_to_f32_with_vec_ty(value, None)
+    }
+
+    fn emulated_f16_to_f32_with_vec_ty(
+        &mut self,
+        value: RValue<'gcc>,
+        f32_vec_ty: Option<Type<'gcc>>,
+    ) -> Option<RValue<'gcc>> {
+        let value_ty = value.get_type();
+        if self.cx.is_emulated_f16_scalar_type(value_ty) {
+            return Some(self.cx.emulated_f16_to_float(value, self.cx.type_f32(), self.location));
+        }
+        let (_, num_units) = self.cx.emulated_f16_vector_info(value_ty)?;
+        let f32_vec_ty =
+            f32_vec_ty.unwrap_or_else(|| self.cx.type_vector(self.cx.type_f32(), num_units as u64));
+        Some(self.map_vector_elements(value, f32_vec_ty, |this, lane, f32_ty| {
+            this.cx.emulated_f16_to_float(lane, f32_ty, this.location)
+        }))
+    }
+
+    fn emulated_f16_pair_to_f32(
+        &mut self,
+        a: RValue<'gcc>,
+        b: RValue<'gcc>,
+    ) -> Option<(RValue<'gcc>, RValue<'gcc>)> {
+        // Share `a`'s widened `f32` vector type handle with `b` so older libgccjit versions
+        // (such as GCC 12) that compare vector types by identity accept the binary op.
+        let a = self.emulated_f16_to_f32_with_vec_ty(a, None)?;
+        let b = self
+            .emulated_f16_to_f32_with_vec_ty(b, Some(a.get_type()))
+            .expect("emulated f16 binary operands should have the same type");
+        Some((a, b))
+    }
+
+    fn f32_to_emulated_f16(&mut self, value: RValue<'gcc>, dest_ty: Type<'gcc>) -> RValue<'gcc> {
+        if self.cx.emulated_f16_vector_info(dest_ty).is_some() {
+            self.map_vector_elements(value, dest_ty, |this, lane, elem_ty| {
+                this.cx.float_to_emulated_f16(lane, elem_ty, this.location)
+            })
+        } else {
+            self.cx.float_to_emulated_f16(value, dest_ty, self.location)
+        }
+    }
+
+    fn float_binary_op(
+        &mut self,
+        a: RValue<'gcc>,
+        b: RValue<'gcc>,
+        op: impl FnOnce(&mut Self, RValue<'gcc>, RValue<'gcc>) -> RValue<'gcc>,
+    ) -> RValue<'gcc> {
+        let dest_ty = a.get_type();
+        if let Some((a, b)) = self.emulated_f16_pair_to_f32(a, b) {
+            let result = op(self, a, b);
+            self.f32_to_emulated_f16(result, dest_ty)
+        } else {
+            op(self, a, b)
+        }
+    }
 }
 
 impl<'tcx> HasTyCtxt<'tcx> for Builder<'_, '_, 'tcx> {
@@ -766,7 +846,7 @@ impl<'a, 'gcc, 'tcx> BuilderMethods<'a, 'tcx> for Builder<'a, 'gcc, 'tcx> {
     }
 
     fn fadd(&mut self, a: RValue<'gcc>, b: RValue<'gcc>) -> RValue<'gcc> {
-        self.assign_to_var(a + b)
+        self.float_binary_op(a, b, |this, a, b| this.assign_to_var(a + b))
     }
 
     // FIXME(antoyo): should we also override the `unchecked_` versions?
@@ -775,7 +855,7 @@ impl<'a, 'gcc, 'tcx> BuilderMethods<'a, 'tcx> for Builder<'a, 'gcc, 'tcx> {
     }
 
     fn fsub(&mut self, a: RValue<'gcc>, b: RValue<'gcc>) -> RValue<'gcc> {
-        self.assign_to_var(a - b)
+        self.float_binary_op(a, b, |this, a, b| this.assign_to_var(a - b))
     }
 
     fn mul(&mut self, a: RValue<'gcc>, b: RValue<'gcc>) -> RValue<'gcc> {
@@ -783,13 +863,15 @@ impl<'a, 'gcc, 'tcx> BuilderMethods<'a, 'tcx> for Builder<'a, 'gcc, 'tcx> {
     }
 
     fn fmul(&mut self, a: RValue<'gcc>, b: RValue<'gcc>) -> RValue<'gcc> {
-        self.assign_to_var(self.cx.context.new_binary_op(
-            self.location,
-            BinaryOp::Mult,
-            a.get_type(),
-            a,
-            b,
-        ))
+        self.float_binary_op(a, b, |this, a, b| {
+            this.assign_to_var(this.cx.context.new_binary_op(
+                this.location,
+                BinaryOp::Mult,
+                a.get_type(),
+                a,
+                b,
+            ))
+        })
     }
 
     fn udiv(&mut self, a: RValue<'gcc>, b: RValue<'gcc>) -> RValue<'gcc> {
@@ -819,7 +901,7 @@ impl<'a, 'gcc, 'tcx> BuilderMethods<'a, 'tcx> for Builder<'a, 'gcc, 'tcx> {
     }
 
     fn fdiv(&mut self, a: RValue<'gcc>, b: RValue<'gcc>) -> RValue<'gcc> {
-        self.assign_to_var(a / b)
+        self.float_binary_op(a, b, |this, a, b| this.assign_to_var(a / b))
     }
 
     fn urem(&mut self, a: RValue<'gcc>, b: RValue<'gcc>) -> RValue<'gcc> {
@@ -858,6 +940,14 @@ impl<'a, 'gcc, 'tcx> BuilderMethods<'a, 'tcx> for Builder<'a, 'gcc, 'tcx> {
         //     ../../../gcc/gcc/cfgexpand.cc:6795
         let a_type = a.get_type();
         let a_type_unqualified = a_type.unqualified();
+        if self.cx.float_type(a_type_unqualified) == Some(abi::Float::F16) {
+            let f32_type = self.type_f32();
+            let a = self.fpext(a, f32_type);
+            let b = self.fpext(b, f32_type);
+            let fmodf = self.context.get_builtin_function("fmodf");
+            let result = self.context.new_call(self.location, fmodf, &[a, b]);
+            return self.fptrunc(result, a_type);
+        }
         if a_type.is_compatible_with(self.cx.float_type) {
             let fmodf = self.context.get_builtin_function("fmodf");
             // FIXME(antoyo): this seems to produce the wrong result.
@@ -866,14 +956,7 @@ impl<'a, 'gcc, 'tcx> BuilderMethods<'a, 'tcx> for Builder<'a, 'gcc, 'tcx> {
 
         #[cfg(feature = "master")]
         match self.cx.float_type(a_type_unqualified) {
-            Some(abi::Float::F16) => {
-                let fmodf = self.context.get_builtin_function("fmodf");
-                let f32_type = self.type_f32();
-                let a = self.context.new_cast(self.location, a, f32_type);
-                let b = self.context.new_cast(self.location, b, f32_type);
-                let result = self.context.new_call(self.location, fmodf, &[a, b]);
-                return self.context.new_cast(self.location, result, a_type);
-            }
+            Some(abi::Float::F16) => unreachable!("handled above"),
             Some(abi::Float::F32) => {
                 let fmodf = self.context.get_builtin_function("fmodf");
                 return self.context.new_call(self.location, fmodf, &[a, b]);
@@ -954,9 +1037,15 @@ impl<'a, 'gcc, 'tcx> BuilderMethods<'a, 'tcx> for Builder<'a, 'gcc, 'tcx> {
     }
 
     fn fneg(&mut self, a: RValue<'gcc>) -> RValue<'gcc> {
+        let a_type = a.get_type();
+        if self.cx.is_emulated_f16_scalar_type(a_type)
+            || self.cx.emulated_f16_vector_info(a_type).is_some()
+        {
+            return set_rvalue_location(self, self.cx.emulated_f16_neg(a, self.location));
+        }
         set_rvalue_location(
             self,
-            self.cx.context.new_unary_op(self.location, UnaryOp::Minus, a.get_type(), a),
+            self.cx.context.new_unary_op(self.location, UnaryOp::Minus, a_type, a),
         )
     }
 
@@ -966,26 +1055,26 @@ impl<'a, 'gcc, 'tcx> BuilderMethods<'a, 'tcx> for Builder<'a, 'gcc, 'tcx> {
 
     fn fadd_fast(&mut self, lhs: RValue<'gcc>, rhs: RValue<'gcc>) -> RValue<'gcc> {
         // NOTE: it seems like we cannot enable fast-mode for a single operation in GCC.
-        let result = set_rvalue_location(self, lhs + rhs);
-        self.assign_to_var(result)
+        let result = self.fadd(lhs, rhs);
+        set_rvalue_location(self, result)
     }
 
     fn fsub_fast(&mut self, lhs: RValue<'gcc>, rhs: RValue<'gcc>) -> RValue<'gcc> {
         // NOTE: it seems like we cannot enable fast-mode for a single operation in GCC.
-        let result = set_rvalue_location(self, lhs - rhs);
-        self.assign_to_var(result)
+        let result = self.fsub(lhs, rhs);
+        set_rvalue_location(self, result)
     }
 
     fn fmul_fast(&mut self, lhs: RValue<'gcc>, rhs: RValue<'gcc>) -> RValue<'gcc> {
         // NOTE: it seems like we cannot enable fast-mode for a single operation in GCC.
-        let result = set_rvalue_location(self, lhs * rhs);
-        self.assign_to_var(result)
+        let result = self.fmul(lhs, rhs);
+        set_rvalue_location(self, result)
     }
 
     fn fdiv_fast(&mut self, lhs: RValue<'gcc>, rhs: RValue<'gcc>) -> RValue<'gcc> {
         // NOTE: it seems like we cannot enable fast-mode for a single operation in GCC.
-        let result = set_rvalue_location(self, lhs / rhs);
-        self.assign_to_var(result)
+        let result = self.fdiv(lhs, rhs);
+        set_rvalue_location(self, result)
     }
 
     fn frem_fast(&mut self, lhs: RValue<'gcc>, rhs: RValue<'gcc>) -> RValue<'gcc> {
@@ -997,22 +1086,22 @@ impl<'a, 'gcc, 'tcx> BuilderMethods<'a, 'tcx> for Builder<'a, 'gcc, 'tcx> {
 
     fn fadd_algebraic(&mut self, lhs: RValue<'gcc>, rhs: RValue<'gcc>) -> RValue<'gcc> {
         // NOTE: it seems like we cannot enable fast-mode for a single operation in GCC.
-        self.assign_to_var(lhs + rhs)
+        self.fadd(lhs, rhs)
     }
 
     fn fsub_algebraic(&mut self, lhs: RValue<'gcc>, rhs: RValue<'gcc>) -> RValue<'gcc> {
         // NOTE: it seems like we cannot enable fast-mode for a single operation in GCC.
-        self.assign_to_var(lhs - rhs)
+        self.fsub(lhs, rhs)
     }
 
     fn fmul_algebraic(&mut self, lhs: RValue<'gcc>, rhs: RValue<'gcc>) -> RValue<'gcc> {
         // NOTE: it seems like we cannot enable fast-mode for a single operation in GCC.
-        self.assign_to_var(lhs * rhs)
+        self.fmul(lhs, rhs)
     }
 
     fn fdiv_algebraic(&mut self, lhs: RValue<'gcc>, rhs: RValue<'gcc>) -> RValue<'gcc> {
         // NOTE: it seems like we cannot enable fast-mode for a single operation in GCC.
-        self.assign_to_var(lhs / rhs)
+        self.fdiv(lhs, rhs)
     }
 
     fn frem_algebraic(&mut self, lhs: RValue<'gcc>, rhs: RValue<'gcc>) -> RValue<'gcc> {
@@ -1346,12 +1435,22 @@ impl<'a, 'gcc, 'tcx> BuilderMethods<'a, 'tcx> for Builder<'a, 'gcc, 'tcx> {
     }
 
     fn fptrunc(&mut self, value: RValue<'gcc>, dest_ty: Type<'gcc>) -> RValue<'gcc> {
-        // FIXME(antoyo): make sure it truncates.
-        set_rvalue_location(self, self.context.new_cast(self.location, value, dest_ty))
+        let res = if self.cx.is_emulated_f16_scalar_type(dest_ty) {
+            self.cx.float_to_emulated_f16(value, dest_ty, self.location)
+        } else {
+            // FIXME(antoyo): make sure it truncates.
+            self.context.new_cast(self.location, value, dest_ty)
+        };
+        set_rvalue_location(self, res)
     }
 
     fn fpext(&mut self, value: RValue<'gcc>, dest_ty: Type<'gcc>) -> RValue<'gcc> {
-        set_rvalue_location(self, self.context.new_cast(self.location, value, dest_ty))
+        let res = if self.cx.is_emulated_f16_scalar_type(value.get_type()) {
+            self.cx.emulated_f16_to_float(value, dest_ty, self.location)
+        } else {
+            self.context.new_cast(self.location, value, dest_ty)
+        };
+        set_rvalue_location(self, res)
     }
 
     fn ptrtoint(&mut self, value: RValue<'gcc>, dest_ty: Type<'gcc>) -> RValue<'gcc> {
@@ -1416,6 +1515,32 @@ impl<'a, 'gcc, 'tcx> BuilderMethods<'a, 'tcx> for Builder<'a, 'gcc, 'tcx> {
         // LLVM has a concept of "unordered compares", where eg ULT returns true if either the two
         // arguments are unordered (i.e. either is NaN), or the lhs is less than the rhs. GCC does
         // not natively have this concept, so in some cases we must manually handle NaNs
+        #[cfg(not(feature = "master"))]
+        if let Some((_, num_units)) = self.cx.emulated_f16_vector_info(lhs.get_type()) {
+            let mask_vec_ty = self.cx.type_vector(self.cx.i16_type, num_units as u64);
+            let lanes: Vec<_> = (0..num_units)
+                .map(|i| {
+                    let index = self.context.new_rvalue_from_long(self.cx.ulong_type, i as i64);
+                    let lhs_lane = self.extract_element(lhs, index);
+                    let rhs_lane = self.extract_element(rhs, index);
+                    let cmp_lane = self.fcmp(op, lhs_lane, rhs_lane);
+                    let as_i16 = self.context.new_cast(self.location, cmp_lane, self.cx.i16_type);
+                    self.context.new_unary_op(
+                        self.location,
+                        UnaryOp::Minus,
+                        self.cx.i16_type,
+                        as_i16,
+                    )
+                })
+                .collect();
+            return self.context.new_rvalue_from_vector(self.location, mask_vec_ty, &lanes);
+        }
+
+        #[cfg(feature = "master")]
+        let emulated_f16_vec_len =
+            self.cx.emulated_f16_vector_info(lhs.get_type()).map(|(_, num_units)| num_units);
+        let (lhs, rhs) = self.emulated_f16_pair_to_f32(lhs, rhs).unwrap_or((lhs, rhs));
+
         let must_handle_nan = match op {
             RealPredicate::RealPredicateFalse => unreachable!(),
             RealPredicate::RealOEQ => false,
@@ -1437,7 +1562,7 @@ impl<'a, 'gcc, 'tcx> BuilderMethods<'a, 'tcx> for Builder<'a, 'gcc, 'tcx> {
 
         let cmp = self.context.new_comparison(self.location, op.to_gcc_comparison(), lhs, rhs);
 
-        if must_handle_nan {
+        let result = if must_handle_nan {
             let is_nan = self.context.new_binary_op(
                 self.location,
                 BinaryOp::LogicalOr,
@@ -1456,7 +1581,15 @@ impl<'a, 'gcc, 'tcx> BuilderMethods<'a, 'tcx> for Builder<'a, 'gcc, 'tcx> {
             )
         } else {
             cmp
+        };
+
+        #[cfg(feature = "master")]
+        if let Some(num_units) = emulated_f16_vec_len {
+            let mask_vec_ty = self.cx.type_vector(self.cx.i16_type, num_units as u64);
+            return self.context.convert_vector(self.location, result, mask_vec_ty);
         }
+
+        result
     }
 
     /* Miscellaneous instructions */
@@ -1959,9 +2092,12 @@ impl<'a, 'gcc, 'tcx> Builder<'a, 'gcc, 'tcx> {
     fn fptoint_sat(
         &mut self,
         signed: bool,
-        val: RValue<'gcc>,
+        mut val: RValue<'gcc>,
         dest_ty: Type<'gcc>,
     ) -> RValue<'gcc> {
+        if let Some(extended) = self.emulated_f16_to_f32(val) {
+            val = extended;
+        }
         let src_ty = self.cx.val_ty(val);
         let (float_ty, int_ty) = if let Some((src_elem, src_len)) =
             self.cx.vector_element_type_and_length(src_ty)
@@ -2325,6 +2461,29 @@ impl<'a, 'gcc, 'tcx> Builder<'a, 'gcc, 'tcx> {
         self.vector_reduce(src, |a, b, context| context.new_binary_op(loc, op, a.get_type(), a, b))
     }
 
+    pub(crate) fn vector_fold_elements(
+        &mut self,
+        src: RValue<'gcc>,
+        init: Option<RValue<'gcc>>,
+        mut op: impl FnMut(&mut Self, RValue<'gcc>, RValue<'gcc>) -> RValue<'gcc>,
+    ) -> RValue<'gcc> {
+        let vector_type = src.get_type().unqualified().dyncast_vector().expect("vector type");
+        let element_count = vector_type.get_num_units();
+        let (mut acc, start) = match init {
+            Some(acc) => (acc, 0),
+            None => {
+                let zero = self.context.new_rvalue_from_long(self.cx.ulong_type, 0);
+                (self.extract_element(src, zero), 1)
+            }
+        };
+        for i in start..element_count {
+            let index = self.context.new_rvalue_from_long(self.cx.ulong_type, i as i64);
+            let elem = self.extract_element(src, index);
+            acc = op(self, acc, elem);
+        }
+        acc
+    }
+
     pub fn vector_reduce_fadd_reassoc(
         &mut self,
         _acc: RValue<'gcc>,
@@ -2333,26 +2492,8 @@ impl<'a, 'gcc, 'tcx> Builder<'a, 'gcc, 'tcx> {
         unimplemented!();
     }
 
-    #[cfg(feature = "master")]
     pub fn vector_reduce_fadd(&mut self, acc: RValue<'gcc>, src: RValue<'gcc>) -> RValue<'gcc> {
-        let vector_type = src.get_type().unqualified().dyncast_vector().expect("vector type");
-        let element_count = vector_type.get_num_units();
-        (0..element_count)
-            .map(|i| {
-                self.context
-                    .new_vector_access(
-                        self.location,
-                        src,
-                        self.context.new_rvalue_from_int(self.int_type, i as _),
-                    )
-                    .to_rvalue()
-            })
-            .fold(acc, |x, i| x + i)
-    }
-
-    #[cfg(not(feature = "master"))]
-    pub fn vector_reduce_fadd(&mut self, _acc: RValue<'gcc>, _src: RValue<'gcc>) -> RValue<'gcc> {
-        unimplemented!();
+        self.vector_fold_elements(src, Some(acc), Self::fadd)
     }
 
     pub fn vector_reduce_fmul_reassoc(
@@ -2363,26 +2504,8 @@ impl<'a, 'gcc, 'tcx> Builder<'a, 'gcc, 'tcx> {
         unimplemented!();
     }
 
-    #[cfg(feature = "master")]
     pub fn vector_reduce_fmul(&mut self, acc: RValue<'gcc>, src: RValue<'gcc>) -> RValue<'gcc> {
-        let vector_type = src.get_type().unqualified().dyncast_vector().expect("vector type");
-        let element_count = vector_type.get_num_units();
-        (0..element_count)
-            .map(|i| {
-                self.context
-                    .new_vector_access(
-                        self.location,
-                        src,
-                        self.context.new_rvalue_from_int(self.int_type, i as _),
-                    )
-                    .to_rvalue()
-            })
-            .fold(acc, |x, i| x * i)
-    }
-
-    #[cfg(not(feature = "master"))]
-    pub fn vector_reduce_fmul(&mut self, _acc: RValue<'gcc>, _src: RValue<'gcc>) -> RValue<'gcc> {
-        unimplemented!()
+        self.vector_fold_elements(src, Some(acc), Self::fmul)
     }
 
     // Inspired by Hacker's Delight min implementation.
@@ -2411,6 +2534,11 @@ impl<'a, 'gcc, 'tcx> Builder<'a, 'gcc, 'tcx> {
         b: RValue<'gcc>,
         direction: ExtremumOperation,
     ) -> RValue<'gcc> {
+        let dest_ty = a.get_type();
+        if let Some((a, b)) = self.emulated_f16_pair_to_f32(a, b) {
+            let result = self.vector_extremum(a, b, direction);
+            return self.f32_to_emulated_f16(result, dest_ty);
+        }
         let vector_type = a.get_type();
 
         // Mask out the NaNs (both QNaN and SNaN) in b and replace them with the corresponding lane

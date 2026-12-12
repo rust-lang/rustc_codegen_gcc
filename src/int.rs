@@ -972,6 +972,13 @@ impl<'gcc, 'tcx> CodegenCx<'gcc, 'tcx> {
         value: RValue<'gcc>,
         dest_typ: Type<'gcc>,
     ) -> RValue<'gcc> {
+        if self.is_emulated_f16_scalar_type(dest_typ) {
+            // Since `f16` overflows to infinity at 65520 (< 2^16) and `f32` represents every
+            // integer up to 2^24 exactly, converting any integer to `f32` first and then
+            // truncating to `f16` has no double rounding.
+            let value = self.int_to_float_cast(signed, value, self.type_f32());
+            return self.float_to_emulated_f16(value, dest_typ, None);
+        }
         let value_type = value.get_type();
         if self.is_native_int_type_or_bool(value_type) {
             return self.context.new_cast(None, value, dest_typ);
@@ -1022,6 +1029,9 @@ impl<'gcc, 'tcx> CodegenCx<'gcc, 'tcx> {
         mut value: RValue<'gcc>,
         dest_typ: Type<'gcc>,
     ) -> RValue<'gcc> {
+        if self.is_emulated_f16_scalar_type(value.get_type()) {
+            value = self.emulated_f16_to_float(value, self.type_f32(), None);
+        }
         let value_type = value.get_type();
         if self.is_native_int_type_or_bool(dest_typ) {
             return self.context.new_cast(None, value, dest_typ);
