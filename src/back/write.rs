@@ -155,6 +155,12 @@ pub(crate) fn codegen(
                             // add_command_line_option here because we use the LTO frontend via gcc.
                             context.add_driver_option("-masm=intel");
                         }
+                        // NOTE: the LTO frontend only sees the options given here, so pass the
+                        // user's GCC arguments again (e.g. -mno-gpopt on MIPS or
+                        // -fcf-protection would otherwise be lost).
+                        for arg in &module.module_llvm.lto_llvm_args {
+                            context.add_driver_option(arg);
+                        }
 
                         // NOTE: these two options are needed to invoke LTO to produce an object file.
                         // We need to initiate a second compilation because the arguments "-x lto"
