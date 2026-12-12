@@ -90,14 +90,12 @@ impl<'gcc, 'tcx> CodegenCx<'gcc, 'tcx> {
                 Ok(value)
             }
 
-            GlobalAlloc::VTable(ty, dyn_ty) => {
-                let vtable = self.tcx.vtable_allocation((
-                    ty,
-                    dyn_ty
-                        .principal()
-                        .map(|principal| self.tcx.instantiate_bound_regions_with_erased(principal)),
-                ));
-                self.alloc_to_backend(self.tcx.global_alloc(vtable))
+            GlobalAlloc::VTable(self_ty, dyn_ty) => {
+                let principal = dyn_ty
+                    .principal()
+                    .map(|principal| self.tcx.instantiate_bound_regions_with_erased(principal));
+
+                Ok(rustc_codegen_ssa::meth::get_vtable(self, self_ty, principal))
             }
         }
     }
