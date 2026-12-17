@@ -4,7 +4,7 @@ use std::collections::HashMap;
 #[cfg(feature = "master")]
 use gccjit::FnAttribute;
 use gccjit::{Block, CType, Context, Function, FunctionType, LValue, Location, RValue, Type};
-use rustc_abi::{Align, HasDataLayout, TargetDataLayout, VariantIdx};
+use rustc_abi::{Align, Float, HasDataLayout, TargetDataLayout, VariantIdx};
 use rustc_codegen_ssa::base::wants_msvc_seh;
 use rustc_codegen_ssa::diagnostics as ssa_errors;
 use rustc_codegen_ssa::traits::{BackendTypes, BaseTypeCodegenMethods, MiscCodegenMethods};
@@ -20,10 +20,10 @@ use rustc_middle::ty::{self, ExistentialTraitRef, Instance, Intrinsic, Ty, TyCtx
 #[cfg(feature = "master")]
 use rustc_session::config::DebugInfo;
 use rustc_session::{PointerAuthSchema, Session};
-use rustc_span::{DUMMY_SP, Span};
+use rustc_span::{DUMMY_SP, Span, bug};
 #[cfg(feature = "master")]
-use rustc_target::spec::{Arch, Os};
-use rustc_target::spec::{HasTargetSpec, HasX86AbiOpt, Target, TlsModel, X86Abi};
+use rustc_target::spec::Os;
+use rustc_target::spec::{Arch, HasTargetSpec, HasX86AbiOpt, Target, TlsModel, X86Abi};
 
 #[cfg(feature = "master")]
 use crate::abi::conv_to_fn_attribute;
@@ -480,6 +480,77 @@ impl<'gcc, 'tcx> CodegenCx<'gcc, 'tcx> {
         } else {
             value
         }
+    }
+
+    pub fn emulated_f16_vector_info(&self, typ: Type<'gcc>) -> Option<(Type<'gcc>, usize)> {
+        if self.supports_f16_type {
+            return None;
+        }
+        let vector_type = typ.unqualified().dyncast_vector()?;
+        let elem_ty = vector_type.get_element_type();
+        self.is_emulated_f16(elem_ty).then_some((elem_ty, vector_type.get_num_units()))
+    }
+
+    fn call_emulated_f16_unary_libcall(
+        &self,
+        name: &str,
+        value: RValue<'gcc>,
+        param_ty: Type<'gcc>,
+        return_ty: Type<'gcc>,
+        location: Option<Location<'gcc>>,
+    ) -> RValue<'gcc> {
+        let prev_linkage = self.linkage.get();
+        let func = self.declare_func(name, return_ty, &[param_ty], false);
+        self.linkage.set(prev_linkage);
+        self.context.new_call(location, func, &[value])
+    }
+
+    pub fn emulated_f16_to_float(
+        &self,
+        value: RValue<'gcc>,
+        dest_ty: Type<'gcc>,
+        location: Option<Location<'gcc>>,
+    ) -> RValue<'gcc> {
+        let value = self.bitcast_if_needed(value, self.u16_type);
+        let (name, return_ty) = match self.float_type(dest_ty) {
+            Some(Float::F32) => ("__extendhfsf2", self.type_f32()),
+            Some(Float::F64) => ("__extendhfdf2", self.type_f64()),
+            Some(Float::F128) => ("__extendhfsf2", self.type_f32()),
+            other => bug!("cannot extend emulated f16 to {other:?} ({dest_ty:?})"),
+        };
+        let res =
+            self.call_emulated_f16_unary_libcall(name, value, self.u16_type, return_ty, location);
+        if dest_ty != return_ty { self.context.new_cast(location, res, dest_ty) } else { res }
+    }
+
+    pub fn float_to_emulated_f16(
+        &self,
+        value: RValue<'gcc>,
+        dest_ty: Type<'gcc>,
+        location: Option<Location<'gcc>>,
+    ) -> RValue<'gcc> {
+        let src_ty = value.get_type();
+        let (name, param_ty) = match self.float_type(src_ty) {
+            Some(Float::F32) => ("__truncsfhf2", self.type_f32()),
+            Some(Float::F64) => ("__truncdfhf2", self.type_f64()),
+            Some(Float::F128) => {
+                let name = if matches!(self.tcx.sess.target.arch, Arch::PowerPC | Arch::PowerPC64) {
+                    "__trunckfhf2"
+                } else {
+                    "__trunctfhf2"
+                };
+                (name, self.type_f128())
+            }
+            other => bug!("cannot truncate {other:?} ({src_ty:?}) to emulated f16"),
+        };
+        let value = if src_ty != param_ty {
+            self.context.new_cast(location, value, param_ty)
+        } else {
+            value
+        };
+        let res =
+            self.call_emulated_f16_unary_libcall(name, value, param_ty, self.u16_type, location);
+        self.bitcast_if_needed(res, dest_ty)
     }
 }
 
