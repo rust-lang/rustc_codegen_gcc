@@ -203,6 +203,7 @@ fn fat_lto(
             GccContext {
                 context: Arc::new(SyncContext::new(new_context(sess))),
                 relocation_model: sess.relocation_model(),
+                lto_llvm_args: vec![],
                 lto_supported,
                 lto_mode: LtoMode::None,
                 temp_dir: None,
@@ -272,6 +273,7 @@ fn fat_lto(
     // NOTE: save the temporary directory used by LTO so that it gets deleted after linking instead
     // of now.
     module.module_llvm.temp_dir = Some(tmp_path);
+    module.module_llvm.lto_llvm_args = sess.opts.cg.llvm_args.clone();
 
     let cpu_option = target_cpu_option(sess);
     codegen(cgcx, &sess.prof, dcx, module, &cgcx.module_config, cpu_option.as_deref())
