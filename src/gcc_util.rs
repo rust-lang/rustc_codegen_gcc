@@ -373,6 +373,23 @@ pub fn new_context<'gcc>(sess: &Session) -> Context<'gcc> {
         context.add_command_line_option("-fdata-sections");
     }
 
+    // NOTE: Apply rustc's path remapping (`-Zremap-cwd-prefix` / `--remap-path-prefix`) to the
+    // `comp_dir` in DWARF. We use `-fdebug-prefix-map` because there is no API in libgccjit to set
+    // `comp_dir`, and GCC retrieves `comp_dir` from the `getcwd()` function
+    // (https://github.com/rust-lang/rustc_codegen_gcc/issues/1033).
+    if let Some(local_cwd) = sess.source_map().working_dir().local_path() {
+        use rustc_span::RemapPathScopeComponents;
+        let remapped_cwd =
+            sess.source_map().working_dir().path(RemapPathScopeComponents::DEBUGINFO);
+        if local_cwd != remapped_cwd {
+            context.add_command_line_option(format!(
+                "-fdebug-prefix-map={}={}",
+                local_cwd.to_string_lossy(),
+                remapped_cwd.to_string_lossy()
+            ));
+        }
+    }
+
     if env::var("CG_GCCJIT_DUMP_RTL").as_deref() == Ok("1") {
         context.add_command_line_option("-fdump-rtl-vregs");
     }
