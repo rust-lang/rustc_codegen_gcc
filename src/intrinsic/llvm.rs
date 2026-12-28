@@ -1,7 +1,11 @@
 use std::borrow::Cow;
 
 use gccjit::{CType, Context, Field, Function, FunctionPtrType, RValue, ToRValue, Type};
+#[cfg(feature = "master")]
+use rustc_codegen_ssa::mir::operand::OperandRef;
 use rustc_codegen_ssa::traits::BuilderMethods;
+#[cfg(feature = "master")]
+use rustc_codegen_ssa::traits::ReturnSlot;
 #[cfg(feature = "master")]
 use rustc_target::spec::Arch;
 
@@ -82,6 +86,86 @@ fn wide_aes_output_type<'a, 'gcc, 'tcx>(
     );
     apply_struct_attributes(aes_output_type.as_type(), &[StructAttribute::Packed]);
     (aes_output_type.as_type(), field1, field2)
+}
+
+/// The value of a non-negative integer constant.
+///
+/// libgccjit has no accessor for it, but the debug string of a constant is its decimal value after
+/// the casts applied to it, like `(signed char)(unsigned char)3`.
+#[cfg(feature = "master")]
+fn const_to_opt_usize(constant: RValue<'_>) -> Option<usize> {
+    let debug = format!("{constant:?}");
+    let mut value = debug.as_str();
+    while let Some(cast) = value.strip_prefix('(') {
+        (_, value) = cast.split_once(')')?;
+    }
+    value.parse().ok()
+}
+
+/// Calls the builtin for an SSE or SSE2 comparison, whose predicate is an immediate in LLVM.
+///
+/// GCC only has builtins taking it as an immediate with AVX, which is also what added the
+/// predicates from 8 on: the ones of SSE are a builtin each.
+#[cfg(feature = "master")]
+pub fn codegen_sse_comparison<'a, 'gcc, 'tcx>(
+    builder: &mut Builder<'a, 'gcc, 'tcx>,
+    name: &str,
+    args: &[OperandRef<'tcx, RValue<'gcc>>],
+) -> Option<RValue<'gcc>> {
+    // In the order of the immediate.
+    let builtins: &[&str; 8] = match name {
+        "llvm.x86.sse.cmp.ps" => &[
+            "__builtin_ia32_cmpeqps",
+            "__builtin_ia32_cmpltps",
+            "__builtin_ia32_cmpleps",
+            "__builtin_ia32_cmpunordps",
+            "__builtin_ia32_cmpneqps",
+            "__builtin_ia32_cmpnltps",
+            "__builtin_ia32_cmpnleps",
+            "__builtin_ia32_cmpordps",
+        ],
+        "llvm.x86.sse2.cmp.pd" => &[
+            "__builtin_ia32_cmpeqpd",
+            "__builtin_ia32_cmpltpd",
+            "__builtin_ia32_cmplepd",
+            "__builtin_ia32_cmpunordpd",
+            "__builtin_ia32_cmpneqpd",
+            "__builtin_ia32_cmpnltpd",
+            "__builtin_ia32_cmpnlepd",
+            "__builtin_ia32_cmpordpd",
+        ],
+        "llvm.x86.sse.cmp.ss" => &[
+            "__builtin_ia32_cmpeqss",
+            "__builtin_ia32_cmpltss",
+            "__builtin_ia32_cmpless",
+            "__builtin_ia32_cmpunordss",
+            "__builtin_ia32_cmpneqss",
+            "__builtin_ia32_cmpnltss",
+            "__builtin_ia32_cmpnless",
+            "__builtin_ia32_cmpordss",
+        ],
+        "llvm.x86.sse2.cmp.sd" => &[
+            "__builtin_ia32_cmpeqsd",
+            "__builtin_ia32_cmpltsd",
+            "__builtin_ia32_cmplesd",
+            "__builtin_ia32_cmpunordsd",
+            "__builtin_ia32_cmpneqsd",
+            "__builtin_ia32_cmpnltsd",
+            "__builtin_ia32_cmpnlesd",
+            "__builtin_ia32_cmpordsd",
+        ],
+        _ => return None,
+    };
+    let &[a, b, predicate] = args else { return None };
+    let args = [a.immediate(), b.immediate(), predicate.immediate()];
+    let (func, args) = match const_to_opt_usize(args[2]).and_then(|value| builtins.get(value)) {
+        Some(builtin) => (builder.context.get_target_builtin_function(builtin), &args[..2]),
+        // Not through the cache of `intrinsic_instances`: the next call of this instance may not
+        // be in a function with AVX.
+        None => (intrinsic(name, builder.cx), &args[..]),
+    };
+    let func = func.get_address(None);
+    Some(builder.call(func.get_type(), None, None, func, ReturnSlot::Direct, args, None, None))
 }
 
 #[cfg_attr(not(feature = "master"), expect(unused_variables))]
@@ -1113,8 +1197,6 @@ pub fn intrinsic<'gcc, 'tcx>(name: &str, cx: &CodegenCx<'gcc, 'tcx>) -> Function
         // FIXME: Should handle other targets than `ia32`.
         "llvm.sqrt.v4f32" => "__builtin_ia32_sqrtps",
         "llvm.sqrt.f32" => return cx.context.get_builtin_function("__builtin_sqrtf"),
-        // FIXME: Should handle other targets than `ia32`.
-        "llvm.smax.v4i32" => "__builtin_ia32_pmaxsd128",
         "llvm.x86.avx512.pmul.dq.512" => "__builtin_ia32_pmuldq512_mask",
         "llvm.x86.avx512.pmulu.dq.512" => "__builtin_ia32_pmuludq512_mask",
         "llvm.x86.avx512.max.ps.512" => "__builtin_ia32_maxps512_mask",
