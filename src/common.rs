@@ -1,4 +1,4 @@
-use gccjit::{GlobalKind, LValue, RValue, ToRValue, Type};
+use gccjit::{LValue, RValue, ToRValue, Type};
 use rustc_abi::Primitive::Pointer;
 use rustc_abi::{self as abi, HasDataLayout};
 use rustc_codegen_ssa::traits::{
@@ -7,7 +7,6 @@ use rustc_codegen_ssa::traits::{
 use rustc_middle::mir::Mutability;
 use rustc_middle::mir::interpret::{GlobalAlloc, PointerArithmetic, Scalar};
 use rustc_middle::ty::layout::LayoutOf;
-use rustc_middle::ty::{Instance, SymbolName};
 use rustc_session::PointerAuthSchema;
 
 use crate::consts::const_alloc_to_gcc;
@@ -55,26 +54,17 @@ impl<'gcc, 'tcx> CodegenCx<'gcc, 'tcx> {
     pub(crate) fn alloc_to_backend(
         &self,
         global_alloc: GlobalAlloc<'tcx>,
-        need_symbol_name: bool,
-    ) -> Result<(RValue<'gcc>, Option<&'tcx str>), u64> {
-        let alloc = match global_alloc {
-            GlobalAlloc::Function { instance, .. } => {
-                return Ok((
-                    self.get_fn_addr(instance, None),
-                    need_symbol_name.then(|| self.symbol_name(instance)),
-                ));
-            }
+    ) -> Result<RValue<'gcc>, u64> {
+        match global_alloc {
+            GlobalAlloc::Function { instance, .. } => Ok(self.get_fn_addr(instance, None)),
             GlobalAlloc::Static(def_id) => {
                 assert!(self.tcx.is_static(def_id));
-                return Ok((
-                    self.get_static(def_id).get_address(None),
-                    need_symbol_name.then(|| self.symbol_name(Instance::mono(self.tcx, def_id))),
-                ));
+                Ok(self.get_static(def_id).get_address(None))
             }
             GlobalAlloc::TypeId { .. } => {
                 // Drop the provenance, the offset contains the bytes of the hash, so
                 // just return 0 as base address.
-                return Err(0);
+                Err(0)
             }
 
             GlobalAlloc::Memory(alloc) => {
@@ -85,46 +75,29 @@ impl<'gcc, 'tcx> CodegenCx<'gcc, 'tcx> {
                     return Err(alloc.inner().align.bytes());
                 }
 
-                alloc
+                let value = match alloc.inner().mutability {
+                    Mutability::Mut => self.static_addr_of_mut(
+                        const_alloc_to_gcc(self, alloc),
+                        alloc.inner().align,
+                        None,
+                    ),
+                    Mutability::Not => self.static_addr_of(alloc, None),
+                };
+                if !self.sess().fewer_names() {
+                    // FIXME(antoyo): set value name.
+                }
+
+                Ok(value)
             }
 
-            GlobalAlloc::VTable(ty, dyn_ty) => {
-                self.tcx
-                    .global_alloc(self.tcx.vtable_allocation((
-                        ty,
-                        dyn_ty.principal().map(|principal| {
-                            self.tcx.instantiate_bound_regions_with_erased(principal)
-                        }),
-                    )))
-                    .unwrap_memory()
+            GlobalAlloc::VTable(self_ty, dyn_ty) => {
+                let principal = dyn_ty
+                    .principal()
+                    .map(|principal| self.tcx.instantiate_bound_regions_with_erased(principal));
+
+                Ok(rustc_codegen_ssa::meth::get_vtable(self, self_ty, principal))
             }
-        };
-
-        if need_symbol_name {
-            let name = self.generate_global_symbol_name();
-
-            let init = crate::consts::const_alloc_to_gcc_uncached(self, alloc);
-            let alloc = alloc.inner();
-            let typ = self.val_ty(init).get_aligned(alloc.align.bytes());
-
-            let global = self.declare_global_with_linkage(&name, typ, GlobalKind::Internal);
-
-            global.global_set_initializer_rvalue(init);
-            self.add_used_global(global);
-            return Ok((global.get_address(None), Some(SymbolName::new(self.tcx, &name).name)));
         }
-
-        let value = match alloc.inner().mutability {
-            Mutability::Mut => {
-                self.static_addr_of_mut(const_alloc_to_gcc(self, alloc), alloc.inner().align, None)
-            }
-            _ => self.static_addr_of(alloc, None),
-        };
-        if !self.sess().fewer_names() {
-            // FIXME(antoyo): set value name.
-        }
-
-        Ok((value, None))
     }
 
     pub(crate) fn const_struct(&self, values: &[RValue<'gcc>], packed: bool) -> RValue<'gcc> {
@@ -309,9 +282,8 @@ impl<'gcc, 'tcx> ConstCodegenMethods for CodegenCx<'gcc, 'tcx> {
             Scalar::Ptr(ptr, _size) => {
                 let (prov, offset) = ptr.prov_and_relative_offset();
                 let alloc_id = prov.alloc_id();
-                let base_addr = match self.alloc_to_backend(self.tcx.global_alloc(alloc_id), false)
-                {
-                    Ok((base_addr, _)) => base_addr,
+                let base_addr = match self.alloc_to_backend(self.tcx.global_alloc(alloc_id)) {
+                    Ok(base_addr) => base_addr,
                     Err(base_addr) => {
                         let val = base_addr.wrapping_add(offset.bytes());
                         let val = self.const_usize(self.tcx.truncate_to_target_usize(val));
